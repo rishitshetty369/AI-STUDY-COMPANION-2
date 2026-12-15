@@ -28,46 +28,55 @@ interface AudioItem {
 }
 
 export function AudioLearning({ push }: Props) {
-  const [notes, setNotes] = useState<NoteRow[]>([]);
-  const [preps, setPreps] = useState<ExamPrepRow[]>([]);
   const [readyDocs, setReadyDocs] = useState<DocumentRow[]>([]);
   const [language, setLanguage] = useState<LanguageCode>('en');
   const [items, setItems] = useState<AudioItem[]>([]);
   const [current, setCurrent] = useState<AudioItem | null>(null);
+  const [loading, setLoading] = useState(true);
   const [loadingAudio, setLoadingAudio] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     (async () => {
-      const [{ data: n }, { data: p }, { data: d }] = await Promise.all([
-        supabase.from('notes').select('*').order('created_at', { ascending: false }).limit(20),
-        supabase.from('exam_prep').select('*').order('created_at', { ascending: false }).limit(20),
-        supabase.from('documents').select('*').eq('status', 'ready'),
-      ]);
-      const noteRows = (n as NoteRow[]) ?? [];
-      const prepRows = (p as ExamPrepRow[]) ?? [];
-      setNotes(noteRows);
-      setPreps(prepRows);
-      setReadyDocs((d as DocumentRow[]) ?? []);
+      try {
+        const [{ data: n }, { data: p }, { data: d }] = await Promise.all([
+          supabase.from('notes').select('*').order('created_at', { ascending: false }).limit(20),
+          supabase.from('exam_prep').select('*').order('created_at', { ascending: false }).limit(20),
+          supabase.from('documents').select('*').eq('status', 'ready'),
+        ]);
+        const noteRows = (n as NoteRow[]) ?? [];
+        const prepRows = (p as ExamPrepRow[]) ?? [];
+        setReadyDocs((d as DocumentRow[]) ?? []);
 
-      const list: AudioItem[] = [
-        ...noteRows.map((x) => ({
-          id: `note-${x.id}`,
-          title: x.title ?? 'Notes',
-          source: 'note' as const,
-          text: noteToText(x.content),
-        })),
-        ...prepRows.map((x) => ({
-          id: `prep-${x.id}`,
-          title: x.title ?? 'Exam prep',
-          source: 'exam-prep' as const,
-          text: x.content.replace(/[#*_[\]]/g, ''),
-        })),
-      ];
-      setItems(list);
+        const list: AudioItem[] = [
+          ...noteRows.map((x) => ({
+            id: `note-${x.id}`,
+            title: x.title ?? 'Notes',
+            source: 'note' as const,
+            text: noteToText(x.content),
+          })),
+          ...prepRows.map((x) => ({
+            id: `prep-${x.id}`,
+            title: x.title ?? 'Exam prep',
+            source: 'exam-prep' as const,
+            text: x.content.replace(/[#*_[\]]/g, ''),
+          })),
+        ];
+        setItems(list);
+      } finally {
+        setLoading(false);
+      }
     })();
+
+    return () => {
+      audioRef.current?.pause();
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
   }, []);
 
   const play = async (item: AudioItem) => {
@@ -76,15 +85,19 @@ export function AudioLearning({ push }: Props) {
     setError(null);
     setPlaying(false);
     try {
-      // Convert in chunks of 2400 chars; play the first chunk and queue the rest
-      const { audioBase64 } = await callStudyAi<{ audioBase64: string }>('tts', {
-        text: item.text.slice(0, 2400),
+      const { audioBase64 } = await callStudyAi<{ audioBase64: string; audioParts?: string[] }>('tts', {
+        text: item.text.slice(0, 20000),
         language,
       });
       const binary = atob(audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+      objectUrlRef.current = url;
 
       if (!audioRef.current) {
         audioRef.current = new Audio();
@@ -120,7 +133,7 @@ export function AudioLearning({ push }: Props) {
     }
   };
 
-  if (notes === null) {
+  if (loading) {
     return (
       <div>
         <PageHeader title="Audio Learning" />

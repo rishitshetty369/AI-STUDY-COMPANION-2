@@ -7,12 +7,30 @@ const corsHeaders = {
 };
 
 const SARVAM_BASE = "https://api.sarvam.ai";
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 function json(body: unknown, status: number) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRetryDelayMs(res: Response | null, attempt: number): number {
+  const retryAfter = res?.headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (!Number.isNaN(seconds) && seconds > 0) {
+      return Math.min(seconds * 1000, 10000);
+    }
+  }
+  const base = 800 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 300);
+  return Math.min(base + jitter, 10000);
 }
 
 async function getAuthedSupabase(req: Request) {
@@ -26,49 +44,390 @@ async function getAuthedSupabase(req: Request) {
   return { supabase, user };
 }
 
-async function sarvamFetch(apiKey: string, path: string, payload: unknown) {
-  const res = await fetch(`${SARVAM_BASE}${path}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "api-subscription-key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const text = await res.text();
-  let data: unknown;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = { raw: text };
+async function sarvamFetch(
+  apiKey: string,
+  path: string,
+  payload: unknown,
+  options: { timeoutMs?: number; maxRetries?: number } = {}
+) {
+  const timeoutMs = options.timeoutMs ?? 55000;
+  const maxRetries = options.maxRetries ?? 2;
+
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(`${SARVAM_BASE}${path}`, {
+        method: "POST",
+        headers: {
+          "api-subscription-key": apiKey,
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      const text = await res.text();
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { raw: text };
+      }
+
+      if (res.ok) {
+        return { ok: true, status: res.status, data };
+      }
+
+      if (RETRYABLE_STATUSES.has(res.status) && attempt < maxRetries) {
+        await sleep(getRetryDelayMs(res, attempt));
+        continue;
+      }
+
+      return { ok: false, status: res.status, data };
+    } catch (err) {
+      const message = err instanceof Error && err.name === "AbortError"
+        ? `Sarvam request timed out after ${timeoutMs}ms`
+        : err instanceof Error
+          ? err.message
+          : "Network error calling Sarvam";
+      lastError = new Error(message);
+      if (attempt < maxRetries) {
+        await sleep(getRetryDelayMs(null, attempt));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  return { ok: res.ok, status: res.status, data };
+
+  throw lastError ?? new Error("Sarvam request failed after retries.");
 }
 
-/** Calls Sarvam-105B and returns the assistant message content. */
-async function chat105B(apiKey: string, messages: { role: string; content: string }[], maxTokens = 4000) {
-  const { ok, status, data } = await sarvamFetch(apiKey, "/v2/chat/completions", {
-    model: "sarvam-105b",
-    messages,
-    max_tokens: maxTokens,
-    temperature: 0.3,
-  });
-  if (!ok) {
-    const detail = JSON.stringify(data).slice(0, 300);
-    throw new Error(`Sarvam chat request failed (${status}): ${detail}`);
-  }
-  const content = (data as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
-  if (!content) throw new Error("Sarvam returned an empty response.");
-  return content;
+interface Chat105BOptions {
+  maxTokens?: number;
+  temperature?: number;
+  reasoningEffort?: "low" | "medium" | "high" | null;
 }
 
-/** Extract the first JSON object/array from an LLM response. */
+/** Calls Sarvam-105B and retries on empty/whitespace content (e.g. reasoning exhaustion). */
+async function chat105B(
+  apiKey: string,
+  messages: { role: string; content: string }[],
+  maxTokensOrOptions: number | Chat105BOptions = 4000
+) {
+  const opts: Chat105BOptions = typeof maxTokensOrOptions === "number"
+    ? { maxTokens: maxTokensOrOptions }
+    : maxTokensOrOptions;
+  const maxTokens = opts.maxTokens ?? 4000;
+  const temperature = opts.temperature ?? 0.3;
+
+  // On sarvam-105b, reasoning_content shares max_tokens; fall back to reasoning_effort: null on retry if content is empty.
+  const effortPlan: ("low" | "medium" | "high" | null)[] = [
+    opts.reasoningEffort === undefined ? "low" : opts.reasoningEffort,
+    null,
+    null,
+  ];
+
+  let lastDetail = "";
+  for (let attempt = 0; attempt < effortPlan.length; attempt++) {
+    const body: Record<string, unknown> = {
+      model: "sarvam-105b",
+      messages,
+      max_tokens: maxTokens,
+      temperature,
+      reasoning_effort: effortPlan[attempt],
+    };
+
+    const { ok, status, data } = await sarvamFetch(apiKey, "/v2/chat/completions", body, {
+      timeoutMs: 60000,
+      maxRetries: 2,
+    });
+
+    if (!ok) {
+      const detail = JSON.stringify(data).slice(0, 300);
+      throw new Error(`Sarvam chat request failed (${status}): ${detail}`);
+    }
+
+    const choice = (data as {
+      choices?: { message?: { content?: string | null; reasoning_content?: string | null }; finish_reason?: string }[];
+    }).choices?.[0];
+    const content = choice?.message?.content;
+    if (typeof content === "string" && content.trim().length > 0) {
+      return content;
+    }
+
+    lastDetail = choice?.finish_reason ? `finish_reason=${choice.finish_reason}` : "empty content";
+    if (attempt < effortPlan.length - 1) {
+      await sleep(700 * (attempt + 1));
+    }
+  }
+
+  throw new Error(`Sarvam returned an empty response (${lastDetail}).`);
+}
+
+function stripMarkdownFences(raw: string): string {
+  const closed = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (closed) return closed[1];
+  const unclosed = raw.match(/```(?:json)?\s*([\s\S]*)$/i);
+  if (unclosed) return unclosed[1];
+  return raw;
+}
+
+function findBalancedJsonEnd(text: string): number {
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      stack.push(ch);
+    } else if (ch === "}" || ch === "]") {
+      const top = stack[stack.length - 1];
+      if ((ch === "}" && top === "{") || (ch === "]" && top === "[")) {
+        stack.pop();
+        if (stack.length === 0) return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function scanJsonState(text: string) {
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      stack.push(ch);
+    } else if (ch === "}" || ch === "]") {
+      const top = stack[stack.length - 1];
+      if ((ch === "}" && top === "{") || (ch === "]" && top === "[")) {
+        stack.pop();
+      }
+    }
+  }
+  return { inString, escaped, stack };
+}
+
+function cleanTruncatedTail(fragment: string): string {
+  let s = fragment.trimEnd();
+  const state = scanJsonState(s);
+
+  if (state.inString) {
+    if (state.escaped) s = s.slice(0, -1);
+    s += '"';
+  }
+
+  for (let pass = 0; pass < 6; pass++) {
+    const prev = s;
+    s = s.trimEnd().replace(/,\s*$/, "");
+
+    // Trailing incomplete object property with missing value: `"key":`
+    if (/:\s*$/.test(s)) {
+      s = s.replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*$/, "");
+    }
+
+    // Trailing incomplete primitive literal after `:` or `[` or `,` (e.g. `tru`, `fal`, `nul`, `-`)
+    s = s.replace(/([:[,]\s*)(?:true|false|null|-?\d+(?:\.\d*)?(?:[eE][+-]?\d*)?)?([A-Za-z_-]+)$/, (m, prefix, word) => {
+      if (word === "true" || word === "false" || word === "null") return m;
+      return prefix;
+    });
+    s = s.replace(/([:[,]\s*)-$/, "$1");
+
+    // If inside an object and the tail is a dangling `"key"` with no `:`, remove it
+    const curState = scanJsonState(s);
+    if (curState.stack[curState.stack.length - 1] === "{") {
+      const danglingKey = s.match(/(?:^|[{,])\s*"(?:[^"\\]|\\.)*"\s*$/);
+      if (danglingKey) {
+        s = s.slice(0, s.length - danglingKey[0].length + (danglingKey[0].startsWith("{") ? 1 : 0));
+      }
+    }
+
+    s = s.trimEnd().replace(/,\s*$/, "");
+    if (s === prev) break;
+  }
+
+  const finalState = scanJsonState(s);
+  while (finalState.stack.length > 0) {
+    const open = finalState.stack.pop();
+    s += open === "{" ? "}" : "]";
+  }
+  return s;
+}
+
+function findTopLevelCommas(text: string): number[] {
+  const commas: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === ",") commas.push(i);
+  }
+  return commas;
+}
+
+/** Extract and salvage JSON from an LLM response, including truncated outputs. */
 function parseJsonLoose(raw: string): unknown {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fenced ? fenced[1] : raw;
+  const candidate = stripMarkdownFences(raw);
   const start = candidate.search(/[[{]/);
   if (start === -1) throw new Error("No JSON found in model output.");
-  const opening = candidate[start];
-  const closing = opening === "{" ? "}" : "]";
-  const end = candidate.lastIndexOf(closing);
-  return JSON.parse(candidate.slice(start, end + 1));
+  const slice = candidate.slice(start);
+
+  const balancedEnd = findBalancedJsonEnd(slice);
+  if (balancedEnd !== -1) {
+    const exact = slice.slice(0, balancedEnd + 1);
+    try {
+      return JSON.parse(exact);
+    } catch {
+      // Remove trailing commas before closing brackets/braces and retry
+      const cleaned = exact.replace(/,\s*([}\]])/g, "$1");
+      try {
+        return JSON.parse(cleaned);
+      } catch {
+        // Fall through to truncation repair
+      }
+    }
+  }
+
+  // Attempt direct salvage of truncated JSON
+  const repaired = cleanTruncatedTail(slice);
+  try {
+    return JSON.parse(repaired);
+  } catch {
+    // Roll back comma-by-comma from the end until a valid prefix can be closed cleanly
+    const commas = findTopLevelCommas(slice);
+    for (let i = commas.length - 1; i >= 0 && commas.length - i <= 25; i--) {
+      const prefix = slice.slice(0, commas[i]);
+      try {
+        return JSON.parse(cleanTruncatedTail(prefix));
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  throw new Error("Could not parse JSON from model output.");
+}
+
+function concatWavBase64(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+
+  const decoded: Uint8Array[] = [];
+  for (const p of parts) {
+    const bin = atob(p);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    decoded.push(bytes);
+  }
+
+  const findDataChunk = (wav: Uint8Array): { dataOffset: number; dataSize: number } | null => {
+    if (wav.length < 44) return null;
+    const riff = String.fromCharCode(wav[0], wav[1], wav[2], wav[3]);
+    const wave = String.fromCharCode(wav[8], wav[9], wav[10], wav[11]);
+    if (riff !== "RIFF" || wave !== "WAVE") return null;
+
+    let offset = 12;
+    while (offset + 8 <= wav.length) {
+      const id = String.fromCharCode(wav[offset], wav[offset + 1], wav[offset + 2], wav[offset + 3]);
+      const size = wav[offset + 4] | (wav[offset + 5] << 8) | (wav[offset + 6] << 16) | (wav[offset + 7] << 24);
+      if (id === "data") {
+        return { dataOffset: offset + 8, dataSize: Math.min(size >>> 0, wav.length - (offset + 8)) };
+      }
+      offset += 8 + (size >>> 0) + ((size & 1) === 1 ? 1 : 0);
+    }
+    return null;
+  };
+
+  const firstInfo = findDataChunk(decoded[0]);
+  if (!firstInfo) return parts[0];
+
+  const header = decoded[0].slice(0, firstInfo.dataOffset);
+  const pcmChunks: Uint8Array[] = [decoded[0].slice(firstInfo.dataOffset, firstInfo.dataOffset + firstInfo.dataSize)];
+  let totalPcm = pcmChunks[0].length;
+
+  for (let i = 1; i < decoded.length; i++) {
+    const info = findDataChunk(decoded[i]);
+    if (!info) return parts[0];
+    const pcm = decoded[i].slice(info.dataOffset, info.dataOffset + info.dataSize);
+    pcmChunks.push(pcm);
+    totalPcm += pcm.length;
+  }
+
+  const combined = new Uint8Array(header.length + totalPcm);
+  combined.set(header, 0);
+  let cursor = header.length;
+  for (const pcm of pcmChunks) {
+    combined.set(pcm, cursor);
+    cursor += pcm.length;
+  }
+
+  // Update RIFF chunk size (offset 4) and data subchunk size (header.length - 4)
+  const view = new DataView(combined.buffer);
+  view.setUint32(4, combined.length - 8, true);
+  view.setUint32(header.length - 4, totalPcm, true);
+
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < combined.length; i += CHUNK) {
+    binary += String.fromCharCode(...combined.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function splitTtsSegments(text: string, maxLen = 2400): string[] {
+  const segments: string[] = [];
+  let remaining = text.slice(0, 20000).trim();
+  while (remaining.length > 0) {
+    if (remaining.length <= maxLen) {
+      segments.push(remaining);
+      break;
+    }
+    let cut = remaining.lastIndexOf(". ", maxLen);
+    if (cut < maxLen * 0.5) cut = remaining.lastIndexOf(" ", maxLen);
+    if (cut <= 0) cut = maxLen;
+    else cut += 1;
+    segments.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+  return segments;
 }
 
 const OWNERSHIP_SELECT = "id, user_id, status, page_count, file_name";
@@ -79,7 +438,7 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const { supabase, user } = await getAuthedSupabase(req);
+    const { user } = await getAuthedSupabase(req);
     if (!user) return json({ error: "Not authenticated" }, 401);
 
     const apiKey = Deno.env.get("SARVAM_API_KEY");
@@ -107,7 +466,7 @@ Deno.serve(async (req: Request) => {
       return doc;
     }
 
-    async function getDocumentContext(documentId: string): Promise<{ page_number: number; content: string }[]> {
+    async function getDocumentContext(documentId: string): Promise<{ page_number: number; extracted_text: string }[]> {
       const { data: pages } = await serviceSupabase
         .from("document_pages")
         .select("page_number, extracted_text")
@@ -118,17 +477,17 @@ Deno.serve(async (req: Request) => {
 
     async function retrieveChunks(documentId: string, query: string, topK = 5) {
       // Embed the query
-      const embedRes = await sarvamFetch(apiKey, "/v2/embeddings", {
+      const embedRes = await sarvamFetch(apiKey!, "/v2/embeddings", {
         model: "embeddinggemma-2",
         input: [`task: search result | query: ${query}`],
-      });
+      }, { timeoutMs: 30000, maxRetries: 2 });
       if (!embedRes.ok) throw new Error("Could not create a search embedding for your question.");
       const vector = (embedRes.data as { data: { embedding: number[] }[] }).data[0].embedding;
 
-      // Similarity search via pgvector (service role bypasses RLS; ownership verified above)
+      // Pass numeric array directly so jsonb receives a JSON array (no extra string-quoting)
       const { data: chunks, error } = await serviceSupabase.rpc("match_document_chunks", {
         p_document_id: documentId,
-        p_query_embedding: JSON.stringify(vector),
+        p_query_embedding: vector,
         p_match_count: topK,
       });
       if (error) throw new Error(`Retrieval failed: ${error.message}`);
@@ -171,8 +530,15 @@ Rules: ${lengthGuide} ${langGuide} Only include content that appears in the mate
 STUDY MATERIAL:
 ${fullText}`;
 
-      const raw = await chat105B(apiKey, [{ role: "user", content: prompt }], 6000);
-      const parsed = parseJsonLoose(raw) as Record<string, unknown>;
+      const raw = await chat105B(apiKey, [{ role: "user", content: prompt }], { maxTokens: 6000, reasoningEffort: "low" });
+      const parsedRaw = parseJsonLoose(raw) as Record<string, unknown>;
+      const parsed = {
+        summary: typeof parsedRaw.summary === "string" ? parsedRaw.summary : "",
+        short_notes: Array.isArray(parsedRaw.short_notes) ? parsedRaw.short_notes : [],
+        definitions: Array.isArray(parsedRaw.definitions) ? parsedRaw.definitions : [],
+        important_points: Array.isArray(parsedRaw.important_points) ? parsedRaw.important_points : [],
+        formulas: Array.isArray(parsedRaw.formulas) ? parsedRaw.formulas : [],
+      };
 
       const { data: saved, error: saveError } = await serviceSupabase
         .from("notes")
@@ -194,10 +560,17 @@ ${fullText}`;
     // ============================================================
     if (action === "chat") {
       const { documentId, question, language } = body as { documentId: string; question: string; language: string };
-      if (!question?.trim()) return json({ error: "Please type a question." }, 400);
+      const trimmedQuestion = question?.trim();
+      if (!trimmedQuestion) return json({ error: "Please type a question." }, 400);
       await loadOwnedDocument(documentId);
 
-      const chunks = await retrieveChunks(documentId, question);
+      let chunks: { page_number: number; content: string; similarity: number }[] = [];
+      try {
+        chunks = await retrieveChunks(documentId, trimmedQuestion);
+      } catch (retrievalErr) {
+        console.error("Vector retrieval failed, falling back to document pages:", retrievalErr);
+      }
+
       const langGuide = language === "en"
         ? "Answer in English."
         : language === "hi"
@@ -229,14 +602,36 @@ ${fullText}`;
         apiKey,
         [
           { role: "system", content: system },
-          { role: "user", content: `Document context:\n${contextBlock}\n\nQuestion: ${question}` },
+          { role: "user", content: `Document context:\n${contextBlock}\n\nQuestion: ${trimmedQuestion}` },
         ],
-        2000
+        { maxTokens: 3000, reasoningEffort: "low" }
       );
+
+      // Persist both user and assistant messages in chronological order
+      const userCreatedAt = new Date().toISOString();
+      const assistantCreatedAt = new Date(Date.now() + 1).toISOString();
+
+      await serviceSupabase
+        .from("chat_messages")
+        .insert({
+          user_id: user.id,
+          document_id: documentId,
+          role: "user",
+          content: trimmedQuestion,
+          citations: null,
+          created_at: userCreatedAt,
+        });
 
       const { data: savedMsg } = await serviceSupabase
         .from("chat_messages")
-        .insert({ user_id: user.id, document_id: documentId, role: "assistant", content: answer, citations })
+        .insert({
+          user_id: user.id,
+          document_id: documentId,
+          role: "assistant",
+          content: answer,
+          citations,
+          created_at: assistantCreatedAt,
+        })
         .select()
         .maybeSingle();
 
@@ -274,9 +669,12 @@ Rules: ${typeGuide} Write questions in ${langGuide}. "page_number" must be the p
 STUDY MATERIAL:
 ${fullText}`;
 
-      const raw = await chat105B(apiKey, [{ role: "user", content: prompt }], 8000);
-      const parsed = parseJsonLoose(raw) as { title?: string; questions?: unknown[] };
-      if (!parsed.questions || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+      const raw = await chat105B(apiKey, [{ role: "user", content: prompt }], { maxTokens: 8000, reasoningEffort: "low" });
+      const parsed = parseJsonLoose(raw) as { title?: string; questions?: Record<string, unknown>[] };
+      const validQuestions = Array.isArray(parsed.questions)
+        ? parsed.questions.filter((q) => q && typeof q.question_text === "string" && q.question_text.trim() && typeof q.correct_answer === "string" && q.correct_answer.trim())
+        : [];
+      if (validQuestions.length === 0) {
         throw new Error("The AI could not generate questions from this document.");
       }
 
@@ -293,7 +691,7 @@ ${fullText}`;
         .maybeSingle();
       if (quizError || !quiz) throw new Error("Could not save the quiz.");
 
-      const questionRows = (parsed.questions as Record<string, unknown>[]).slice(0, count).map((q, i) => ({
+      const questionRows = validQuestions.slice(0, count).map((q, i) => ({
         quiz_id: quiz.id,
         question_text: String(q.question_text ?? ""),
         question_type: q.question_type === "short_answer" ? "short_answer" : "mcq",
@@ -303,10 +701,14 @@ ${fullText}`;
         page_number: typeof q.page_number === "number" ? q.page_number : null,
         position: i,
       }));
-      const { error: qError } = await serviceSupabase.from("quiz_questions").insert(questionRows);
+      const { data: insertedQuestions, error: qError } = await serviceSupabase
+        .from("quiz_questions")
+        .insert(questionRows)
+        .select()
+        .order("position");
       if (qError) throw new Error("Could not save quiz questions.");
 
-      return json({ quiz }, 200);
+      return json({ quiz: { ...quiz, quiz_questions: insertedQuestions ?? [] } }, 200);
     }
 
     // ============================================================
@@ -335,7 +737,7 @@ ${fullText}`;
 STUDY MATERIAL:
 ${fullText}`;
 
-      const content = await chat105B(apiKey, [{ role: "user", content: prompt }], 6000);
+      const content = await chat105B(apiKey, [{ role: "user", content: prompt }], { maxTokens: 6000, reasoningEffort: "low" });
 
       const { data: saved, error: saveError } = await serviceSupabase
         .from("exam_prep")
@@ -353,29 +755,25 @@ ${fullText}`;
     }
 
     // ============================================================
-    // TTS (Bulbul) - returns base64 audio
+    // TTS (Bulbul) - returns combined base64 audio + all chunk parts
     // ============================================================
     if (action === "tts") {
       const { text, language } = body as { text: string; language: "en" | "hi" | "mr" };
       if (!text?.trim()) return json({ error: "Nothing to convert." }, 400);
 
       const locale = language === "hi" ? "hi-IN" : language === "mr" ? "mr-IN" : "en-IN";
-      // Bulbul accepts max 2500 chars per request; chunk if needed and concat
-      const segments: string[] = [];
-      let remaining = text.slice(0, 20000);
-      while (remaining.length > 0) {
-        segments.push(remaining.slice(0, 2400));
-        remaining = remaining.slice(2400);
-      }
+      const segments = splitTtsSegments(text, 2400);
 
       const audioParts: string[] = [];
       for (const seg of segments) {
         const res = await sarvamFetch(apiKey, "/text-to-speech", {
-          model: "bulbul:v4-flash",
+          model: "bulbul:v3",
           text: seg,
-          target_language_knn: locale,
+          target_language_code: locale,
+          speaker: "priya",
           speech_sample_rate: 22050,
-        });
+          output_audio_codec: "wav",
+        }, { timeoutMs: 30000, maxRetries: 2 });
         if (!res.ok) {
           const detail = JSON.stringify(res.data).slice(0, 300);
           throw new Error(`Text-to-speech failed (${res.status}): ${detail}`);
@@ -385,22 +783,30 @@ ${fullText}`;
         audioParts.push(audios[0]);
       }
 
-      return json({ audioBase64: audioParts[0], parts: audioParts.length }, 200);
+      const audioBase64 = concatWavBase64(audioParts);
+      return json({ audioBase64, audioParts, parts: audioParts.length }, 200);
     }
 
     // ============================================================
     // TRANSLATE
     // ============================================================
     if (action === "translate") {
-      const { text, targetLanguage } = body as { text: string; targetLanguage: "en" | "hi" | "mr" };
+      const { text, targetLanguage, sourceLanguage } = body as {
+        text: string;
+        targetLanguage: "en" | "hi" | "mr";
+        sourceLanguage?: "en" | "hi" | "mr" | "auto";
+      };
       if (!text?.trim()) return json({ error: "Nothing to translate." }, 400);
-      const target = targetLanguage === "hi" ? "hi-IN" : targetLanguage === "mr" ? "mr-IN" : "en-IN";
+      const toLocale = (lang: string) => (lang === "hi" ? "hi-IN" : lang === "mr" ? "mr-IN" : "en-IN");
+      const target = toLocale(targetLanguage);
+      const source = !sourceLanguage || sourceLanguage === "auto" ? "auto" : toLocale(sourceLanguage);
 
       const res = await sarvamFetch(apiKey, "/translate", {
+        model: "mayura:v1",
         input: text.slice(0, 2000),
-        source_language_code: "auto",
+        source_language_code: source,
         target_language_code: target,
-      });
+      }, { timeoutMs: 30000, maxRetries: 2 });
       if (!res.ok) {
         const detail = JSON.stringify(res.data).slice(0, 300);
         throw new Error(`Translation failed (${res.status}): ${detail}`);

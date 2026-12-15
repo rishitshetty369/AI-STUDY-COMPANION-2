@@ -341,7 +341,7 @@ export function QuizGenerator({ push }: Props) {
 
 function isAnswerCorrect(given: string, q: QuizQuestionRow): boolean {
   if (!given) return false;
-  const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9\u0900-\u097F]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalize = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, ' ').replace(/\s+/g, ' ').trim();
   if (q.question_type === 'mcq') {
     return normalize(given) === normalize(q.correct_answer);
   }

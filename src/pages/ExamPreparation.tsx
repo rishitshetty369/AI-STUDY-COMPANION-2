@@ -3,7 +3,6 @@ import {
   ClipboardCheck,
   FileText,
   Loader2,
-  Sparkles,
   HelpCircle,
   ListChecks,
   Sigma,

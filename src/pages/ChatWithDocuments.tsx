@@ -98,6 +98,7 @@ export function ChatWithDocuments({ push }: Props) {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not get an answer.';
       setError(message);
+      push('error', message);
       // Remove optimistic message on failure so the user can retry
       setMessages((m) => m.filter((x) => x.id !== optimistic.id));
       setQuestion(q);

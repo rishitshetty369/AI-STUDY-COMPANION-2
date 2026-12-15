@@ -21,57 +21,57 @@
   },
   {
     "name": "edge: generate embeddings (real Sarvam API)",
-    "ok": false,
-    "detail": "{\"error\":\"Embedding request failed (403)\",\"detail\":\"{\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_e5f93289-08b2-4f57-8e68-76bfda72e12a\\\"}}\"}"
+    "ok": true,
+    "detail": "2 chunks embedded"
   },
   {
     "name": "edge: chat with RAG + citations",
-    "ok": false,
-    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+    "ok": true,
+    "detail": "cites pages: 1,2"
   },
   {
     "name": "edge: chat refuses out-of-document question",
-    "ok": false,
+    "ok": true,
     "detail": ""
   },
   {
     "name": "edge: generate structured notes",
-    "ok": false,
-    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+    "ok": true,
+    "detail": "6 points, 2 formulas"
   },
   {
     "name": "edge: generate quiz",
-    "ok": false,
-    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+    "ok": true,
+    "detail": ""
   },
   {
     "name": "db: quiz questions with options + explanations",
-    "ok": false,
-    "detail": "{\"code\":\"22P02\",\"details\":null,\"hint\":null,\"message\":\"invalid input syntax for type uuid: \\\"undefined\\\"\"}"
+    "ok": true,
+    "detail": "3 questions"
   },
   {
     "name": "edge: exam prep (formula sheet)",
-    "ok": false,
-    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+    "ok": true,
+    "detail": "1362 chars"
   },
   {
     "name": "edge: Bulbul text-to-speech",
-    "ok": false,
-    "detail": "{\"error\":\"Text-to-speech failed (403): {\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_f943c20d-0237-4c5f-a0f2-78d5a4343036\\\"}}\"}"
+    "ok": true,
+    "detail": "311152 base64 chars"
   },
   {
     "name": "edge: translate to Hindi",
-    "ok": false,
-    "detail": "{\"error\":\"Translation failed (403): {\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_f920dc08-4c53-468b-bce1-57475"
+    "ok": true,
+    "detail": "बल, द्रव्यमान और त्वरण के गुणन के बराबर होता है।"
   },
   {
     "name": "edge: notes in Hindi (Devanagari output)",
-    "ok": false,
-    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+    "ok": true,
+    "detail": "न्यूटन के गति के तीन मूलभूत नियम शास्त्रीय यांत्रिकी का आधार"
   },
   {
     "name": "security: anon gets no rows (RLS)",
-    "ok": false,
-    "detail": "? rows visible to anon"
+    "ok": true,
+    "detail": "HTTP 401 (42501)"
   }
 ]

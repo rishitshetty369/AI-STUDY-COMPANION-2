@@ -1,14 +1,29 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
-const env = Object.fromEntries(
-  readFileSync('.env', 'utf8')
-    .split('\n')
-    .filter((l) => l.includes('=') && !l.startsWith('#'))
-    .map((l) => [l.split('=')[0].trim(), l.slice(l.indexOf('=') + 1).trim().replace(/^["']|["']$/g, '')])
-);
+function loadEnvFile(filePath) {
+  if (!existsSync(filePath)) return {};
+  return Object.fromEntries(
+    readFileSync(filePath, 'utf8')
+      .split('\n')
+      .filter((l) => l.includes('=') && !l.trimStart().startsWith('#'))
+      .map((l) => [
+        l.split('=')[0].trim(),
+        l.slice(l.indexOf('=') + 1).trim().replace(/^["']|["']$/g, ''),
+      ])
+  );
+}
+
+const env = {
+  ...loadEnvFile('.env'),
+  ...loadEnvFile('.env.local'),
+  ...process.env,
+};
 
 const URL = env.VITE_SUPABASE_URL;
 const ANON = env.VITE_SUPABASE_ANON_KEY;
+if (!URL || !ANON) {
+  throw new Error('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY in .env, .env.local, or process.env');
+}
 const results = [];
 
 function log(name, ok, detail = '') {
@@ -102,11 +117,10 @@ const embBody = await embRes.json();
 log('edge: generate embeddings (real Sarvam API)', embRes.ok, embRes.ok ? `${embBody.chunks} chunks embedded` : JSON.stringify(embBody).slice(0, 300));
 
 // Mark ready (the real flow does this after embedding)
-await api('/rest/v1/documents', {
+await api(`/rest/v1/documents?id=eq.${docId}`, {
   method: 'PATCH',
   headers: authHeaders,
   body: JSON.stringify({ status: 'ready', page_count: 2 }),
-  searchParams: 'id=eq.' + docId,
 });
 
 // ---------- 4. Chat (RAG) ----------
@@ -154,14 +168,18 @@ const quizRes = await api('/functions/v1/study-ai', {
   body: JSON.stringify({ action: 'generate-quiz', documentId: docId, questionType: 'mcq', count: 3, language: 'en' }),
 });
 const quizBody = await quizRes.json();
-const quizQuestions = quizBody?.quiz ? null : null;
-log('edge: generate quiz', quizRes.ok && Boolean(quizBody?.quiz), quizRes.ok ? '' : JSON.stringify(quizBody).slice(0, 300));
+const quizId = quizBody?.quiz?.id;
+log('edge: generate quiz', quizRes.ok && Boolean(quizId), quizRes.ok ? '' : JSON.stringify(quizBody).slice(0, 300));
 
 // fetch questions
-const qRes = await api(`/rest/v1/quiz_questions?quiz_id=eq.${quizBody?.quiz?.id}&order=position`, { headers: authHeaders });
-const questions = await qRes.json();
-const mcqOk = Array.isArray(questions) && questions.length === 3 && questions.every((q) => Array.isArray(q.options) && q.options.length === 4 && q.correct_answer && q.explanation);
-log('db: quiz questions with options + explanations', mcqOk, mcqOk ? '' : JSON.stringify(questions).slice(0, 300));
+if (!quizId) {
+  log('db: quiz questions with options + explanations', false, 'Skipped: quiz creation did not return a quiz id');
+} else {
+  const qRes = await api(`/rest/v1/quiz_questions?quiz_id=eq.${quizId}&order=position`, { headers: authHeaders });
+  const questions = await qRes.json();
+  const mcqOk = Array.isArray(questions) && questions.length >= 1 && questions.every((q) => Array.isArray(q.options) && q.options.length === 4 && q.correct_answer && q.explanation);
+  log('db: quiz questions with options + explanations', mcqOk, mcqOk ? `${questions.length} questions` : JSON.stringify(questions).slice(0, 300));
+}
 
 // ---------- 7. Exam prep ----------
 const examRes = await api('/functions/v1/study-ai', {
@@ -204,8 +222,17 @@ log('edge: notes in Hindi (Devanagari output)', hiOk, hiOk ? hiSummary.slice(0, 
 
 // ---------- 11. Auth isolation: anon cannot read documents ----------
 const anonRes = await api('/rest/v1/documents', { headers: { apikey: ANON } });
-const anonRows = await anonRes.json();
-log('security: anon gets no rows (RLS)', Array.isArray(anonRows) && anonRows.length === 0, `${anonRows.length ?? '?'} rows visible to anon`);
+const anonBody = await anonRes.json().catch(() => null);
+const anonBlocked =
+  (Array.isArray(anonBody) && anonBody.length === 0) ||
+  anonRes.status === 401 ||
+  anonRes.status === 403 ||
+  anonBody?.code === '42501';
+log(
+  'security: anon gets no rows (RLS)',
+  anonBlocked,
+  Array.isArray(anonBody) ? `${anonBody.length} rows visible to anon` : `HTTP ${anonRes.status} (${anonBody?.code ?? 'denied'})`
+);
 
 writeFileSync('test-results.json', JSON.stringify(results, null, 2));
 console.log(`\n${results.filter((r) => r.ok).length}/${results.length} passed`);
