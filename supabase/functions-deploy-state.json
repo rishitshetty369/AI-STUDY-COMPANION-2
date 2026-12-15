@@ -1,0 +1,21 @@
+{
+  "projectId": "73695109",
+  "functions": {
+    "sarvam-proxy": {
+      "hasChanged": false,
+      "hash": "74a483cbc918c08ec7e72cbc514e02cd55144fd78cff2160046b5f8b6ade0c02"
+    },
+    "setup-status": {
+      "hasChanged": false,
+      "hash": "dff1a56a62f2b97319813f255d7222e110a73f42c765b05bec1ae4d6dbdc8564"
+    },
+    "document-processing": {
+      "hasChanged": false,
+      "hash": "1649bf1fd8726613124b89cabcbdb915ec8ef7bab98a5d6cfaba731165e6912c"
+    },
+    "study-ai": {
+      "hasChanged": false,
+      "hash": "344ae5db4a65ae449bb045403dbd270ba85f8ac223f48d9b57ce2490f323bca2"
+    }
+  }
+}

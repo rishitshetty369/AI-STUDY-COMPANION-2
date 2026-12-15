@@ -1,0 +1,77 @@
+[
+  {
+    "name": "auth: sign up + get session token",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "db: create subject",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "db: create document row",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "db: insert document pages",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "edge: generate embeddings (real Sarvam API)",
+    "ok": false,
+    "detail": "{\"error\":\"Embedding request failed (403)\",\"detail\":\"{\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_e5f93289-08b2-4f57-8e68-76bfda72e12a\\\"}}\"}"
+  },
+  {
+    "name": "edge: chat with RAG + citations",
+    "ok": false,
+    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+  },
+  {
+    "name": "edge: chat refuses out-of-document question",
+    "ok": false,
+    "detail": ""
+  },
+  {
+    "name": "edge: generate structured notes",
+    "ok": false,
+    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+  },
+  {
+    "name": "edge: generate quiz",
+    "ok": false,
+    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+  },
+  {
+    "name": "db: quiz questions with options + explanations",
+    "ok": false,
+    "detail": "{\"code\":\"22P02\",\"details\":null,\"hint\":null,\"message\":\"invalid input syntax for type uuid: \\\"undefined\\\"\"}"
+  },
+  {
+    "name": "edge: exam prep (formula sheet)",
+    "ok": false,
+    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+  },
+  {
+    "name": "edge: Bulbul text-to-speech",
+    "ok": false,
+    "detail": "{\"error\":\"Text-to-speech failed (403): {\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_f943c20d-0237-4c5f-a0f2-78d5a4343036\\\"}}\"}"
+  },
+  {
+    "name": "edge: translate to Hindi",
+    "ok": false,
+    "detail": "{\"error\":\"Translation failed (403): {\\\"error\\\":{\\\"message\\\":\\\"Invalid or missing authentication credentials\\\",\\\"code\\\":\\\"invalid_api_key_error\\\",\\\"request_id\\\":\\\"20261215_f920dc08-4c53-468b-bce1-57475"
+  },
+  {
+    "name": "edge: notes in Hindi (Devanagari output)",
+    "ok": false,
+    "detail": "{\"error\":\"This document is still being processed or failed. Check My Documents.\"}"
+  },
+  {
+    "name": "security: anon gets no rows (RLS)",
+    "ok": false,
+    "detail": "? rows visible to anon"
+  }
+]

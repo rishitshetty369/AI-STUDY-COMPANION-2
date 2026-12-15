@@ -1,0 +1,13 @@
+project_id = "ai-study-companion"
+
+[functions.setup-status]
+verify_jwt = true
+
+[functions.sarvam-proxy]
+verify_jwt = true
+
+[functions.document-processing]
+verify_jwt = true
+
+[functions.study-ai]
+verify_jwt = true
